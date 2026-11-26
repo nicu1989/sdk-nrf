@@ -665,3 +665,73 @@ If there is a ``gn gen`` command, the script enters the command's build director
 The results are integrated with the main build directory results.
 
 This also applies to applications that use GN-based external projects such as Matter applications.
+
+Testing the west command
+************************
+
+Run the pytest suite from the :file:`nrf` checkout in an initialized west workspace.
+Use Python 3.12, with the matching |NCS| toolchain environment active for firmware builds.
+Keep the workspace and toolchain on the same drive on Windows.
+The tests launch the installed ``west`` executable and generate reports in temporary directories.
+All sample tests are build-only.
+The `test framework guide <tests/README.md>`_ describes each file, the evidence checked
+by each sample, and how to investigate CI failures.
+
+Install the test dependencies using the Python environment that supplies ``west`::
+
+   python -m pip install -r scripts/west_commands/sbom/tests/requirements.txt
+
+The following commands work in PowerShell, Bash and zsh::
+
+   python -m pytest -ra scripts/west_commands/sbom/tests -m "not sdk_build"
+   python -m pytest -ra scripts/west_commands/sbom/tests -m sdk_build -k timeslot
+   python -m pytest -ra scripts/west_commands/sbom/tests -m "not matter"
+
+The first command runs the feature tests. Run ``west update`` during workspace setup to
+populate the SDK. The tests exercise the following behaviors.
+
+* :file:`test_command.py` covers file selection and errors, license evidence and detector
+  ordering, ScanCode, cache compatibility and invalidation, Git provenance, and package
+  metadata. It validates an SPDX 2.3 document and an SPDX 3.0.1 document independently.
+* :file:`test_signing.py` signs reports with encrypted PEM and cosign keys and checks
+  verification, tampering, incorrect keys and output collisions.
+* :file:`test_build_input.py` covers GNU and LLVM linker maps, archive members, nested GN
+  and CMake builds, link dependency direction and HEX-only sysbuild domains.
+* :file:`test_workspace.py` scans a tracked file from every active, cloned west project
+  in one invocation and verifies its owning package and checksum.
+
+The second command builds the MPSL timeslot sample and checks the linked nrfxlib archive.
+The third adds Bluetooth Peripheral LBS with MCUboot and TF-M Hello World. For each sample,
+:file:`test_samples.py` compares the file inventory, hashes, packages and dependency edges
+across both SPDX formats for every analyzable sysbuild domain.
+
+To include Matter, start with a separate checkout of the revision under test in a new directory
+named :file:`nrf`. From its parent directory, initialize the workspace with the test manifest::
+
+   west init -l --mf scripts/west_commands/sbom/tests/west-matter.yml nrf
+   west update --narrow -o=--depth=1
+   cd nrf
+   python -m pip install -r scripts/west_commands/sbom/tests/requirements.txt
+   python -m pytest -ra scripts/west_commands/sbom/tests
+
+The test manifest combines this checkout's SDK revisions with the pinned Matter add-on and
+its connectedhomeip submodules. The pin uses the published ``v1.0.99-preview-nrf7120`` tag
+because its sysbuild configuration supports the removal of Partition Manager from the SDK.
+Run ``-m matter`` to select the Matter template build alone.
+The base samples use the regular SDK manifest even when run in the Matter test workspace.
+An incompatible add-on and SDK combination fails the Matter build during configuration.
+
+Two tests record known issues as strict expected failures.
+
+* ``test_unstaged_change`` checks for the missing local-modification comment when
+  ``git-info`` scans a tracked file with unstaged edits.
+* ``test_standalone_hex_without_archiver`` reproduces the Matter factory-data image's
+  standalone build layout. Analyzing this HEX file fails when its CMake cache omits
+  ``CMAKE_AR``. Passing the toolchain archiver with ``--ar`` works around the issue.
+
+Pytest reports the known diagnostics as ``XFAIL``. Once the behavior is fixed, a strict
+``XPASS`` fails CI so the marker can be removed.
+
+Use ``--sbom-work-dir=../sbom-test-runs`` to retain build directories, command logs and reports
+under a new run directory in the workspace. GitHub Actions publishes JUnit, command logs and
+reports for each operating system and suite. Use the failed pytest case ID to rerun a scenario.

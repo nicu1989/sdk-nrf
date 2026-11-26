@@ -1,75 +1,95 @@
 name: NCS west ncs-sbom
 
 on:
+  workflow_dispatch:
   pull_request:
-    branches: [main]
     paths:
       - .github/workflows/west-sbom.yml
       - scripts/west_commands/sbom/**
+      - scripts/west-commands.yml
       - scripts/requirements-west-ncs-sbom.txt
+      - scripts/requirements-fixed.txt
+      - scripts/tools-versions-*.yml
+      - scripts/print_toolchain_checksum.sh
+      - VERSION
+      - west.yml
+      - applications/image_flasher/**
+      - samples/mpsl/timeslot/**
+      - samples/bluetooth/peripheral_lbs/**
+      - samples/tfm/tfm_hello_world/**
 
 permissions:
   contents: read
 
 jobs:
-  toolchain-image:
-    name: Find NCS toolchain Docker image
-    runs-on: ubuntu-24.04
-    outputs:
-      image: ${{ steps.find.outputs.image }}
+  test:
+    name: ${{ matrix.suite }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-26]
+        suite: [base, matter]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         with:
+          path: ncs/nrf
           persist-credentials: false
 
-      - name: Find image matching the toolchain
-        id: find
-        run: |
-          IMAGE=ghcr.io/nrfconnect/sdk-nrf-toolchain
-          TOOLCHAIN_ID=$(./scripts/print_toolchain_checksum.sh)
-          if docker manifest inspect "$IMAGE:$TOOLCHAIN_ID" > /dev/null 2>&1; then
-            echo "image=$IMAGE:$TOOLCHAIN_ID" >> "$GITHUB_OUTPUT"
-          else
-            echo "No toolchain image for $TOOLCHAIN_ID, using $IMAGE:latest"
-            echo "image=$IMAGE:latest" >> "$GITHUB_OUTPUT"
-          fi
+      - name: Install the checkout's native toolchain
+        id: toolchain
+        uses: nrfconnect/action-ncs-toolchain-setup@b55b92fc27b1f8f3c174921eeadc285fa5c6f36e
 
-  run-west-sbom:
-    name: Run smoke tests for ncs-sbom in the NCS toolchain
-    needs: toolchain-image
-    runs-on: ubuntu-24.04
-    container:
-      image: ${{ needs.toolchain-image.outputs.image }}
-    defaults:
-      run:
+      - name: Prepare workspace and run pytest
         shell: bash
-    steps:
-      - name: Checkout sources
-        uses: nrfconnect/action-checkout-west-update@main
+        env:
+          BUNDLE: ${{ steps.toolchain.outputs.toolchain-bundle-id }}
+          SUITE: ${{ matrix.suite }}
+          PYTHONUTF8: '1'
+        run: |
+          workspace="$PWD/ncs"
+          launcher=("$PWD/nrfutil")
+          bundle_args=(--toolchain-bundle-id "$BUNDLE")
+          pip_prefix=()
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Short paths on the same drive as sdk-manager's native toolchain.
+            git config --global core.longpaths true
+            workspace=C:/s
+            mkdir -p "$workspace"
+            git clone --local --no-hardlinks ncs/nrf "$workspace/nrf"
+            git -C "$workspace/nrf" remote set-url origin "$(git -C ncs/nrf remote get-url origin)"
+            test "$(git -C "$workspace/nrf" rev-parse HEAD)" = "$(git -C ncs/nrf rev-parse HEAD)"
+            launcher=("$PWD/nrfutil.exe")
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            # The setup action installs a root-owned bundle under /opt/nordic/ncs.
+            # Only installation of its additional Python dependencies needs sudo.
+            bundle_args=(--toolchain-path "/opt/nordic/ncs/toolchains/$BUNDLE")
+            pip_prefix=(sudo)
+          fi
+          echo "SBOM_RESULTS=$workspace/r" >> "$GITHUB_ENV"
+          cd "$workspace"
+          tc=("${launcher[@]}" sdk-manager toolchain launch "${bundle_args[@]}" --)
+          tests=nrf/scripts/west_commands/sbom/tests
+          manifest=west.yml
+          marker='not matter'
+          if [[ "$SUITE" == matter ]]; then
+            manifest=scripts/west_commands/sbom/tests/west-matter.yml
+            marker=matter
+          fi
+          "${tc[@]}" west init -l --mf "$manifest" nrf
+          "${tc[@]}" west update --narrow -o=--depth=1
+          "${pip_prefix[@]}" "${tc[@]}" python -m pip install -r "$tests/requirements.txt"
+          "${tc[@]}" python -m pytest -ra "$tests" -m "$marker" --sbom-work-dir=r --junitxml=r/junit.xml
+
+      - name: Upload test results
+        if: ${{ !cancelled() && env.SBOM_RESULTS != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          path: nrf
-      - name: Install requirements
-        run: |
-          pip3 install -r nrf/scripts/requirements-west-ncs-sbom.txt
-      - name: Smoke test ncs-sbom
-        run: |
-          west ncs-sbom -h
-
-          # create a dummy file
-          echo "/* SPDX-License-Identifier: LicenseRef-Nordic-5-Clause */" > test_file.c
-
-          # run ncs-sbom with scancode-toolkit
-          west ncs-sbom \
-            --input-files test_file.c \
-            --license-detectors scancode-toolkit \
-            --output-html scancode_report.html
-
-          # generate an SPDX 3.0 report and validate it
-          west ncs-sbom \
-            --input-files test_file.c \
-            --license-detectors spdx-tag \
-            --spdx-version 3.0 \
-            --output-spdx report.jsonld
-
-          spdx3-validate --spdx-version auto --json report.jsonld
+          name: sbom-${{ matrix.os }}-${{ matrix.suite }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ env.SBOM_RESULTS }}/junit.xml
+            ${{ env.SBOM_RESULTS }}/sbt-*/*/logs/*
+            ${{ env.SBOM_RESULTS }}/sbt-*/*/reports/*

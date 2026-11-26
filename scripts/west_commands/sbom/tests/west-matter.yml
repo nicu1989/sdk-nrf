@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: LicenseRef-Nordic-5-Clause
+manifest:
+  self:
+    path: nrf
+    import: west.yml
+  projects:
+    - name: ncs-matter
+      url: https://github.com/nrfconnect/ncs-matter
+      # This add-on release supports SDK revisions after Partition Manager removal.
+      revision: d96cbccc0d0e7dee585f4465978410e8f4497c64  # v1.0.99-preview-nrf7120
+      import:
+        name-allowlist: [matter]
